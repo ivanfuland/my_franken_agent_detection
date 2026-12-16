@@ -215,9 +215,14 @@ impl CodexConnector {
                 "model_context_window",
                 "total_token_usage",
             ],
-            &[],
+            &["last_usage_includes_reasoning"],
             "token_count info",
         )?;
+        if let Some(flag) = info_object.get("last_usage_includes_reasoning") {
+            if !flag.is_boolean() {
+                anyhow::bail!("token_count last_usage_includes_reasoning must be a boolean");
+            }
+        }
 
         let _context_window = info_object
             .get("model_context_window")
@@ -3283,6 +3288,51 @@ not valid json at all
         assert_eq!(assistant.extra["cass"]["token_usage"]["output_tokens"], 11);
         assert_eq!(assistant.extra["cass"]["token_usage"]["total_tokens"], 21);
         assert_eq!(assistant.extra["cass"]["token_usage"]["data_source"], "api");
+    }
+
+    #[test]
+    fn scan_codex_token_count_with_last_usage_includes_reasoning_attaches_usage() {
+        // Codex CLI 0.177.4 emits `last_usage_includes_reasoning` (boolean) on
+        // `token_count.info` alongside `cache_write_input_tokens` in both
+        // `last_token_usage` and `total_token_usage`.
+        let content = concat!(
+            r#"{"type":"response_item","timestamp":"2026-12-14T00:00:00Z","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer"}]}}"#,
+            "
+",
+            r#"{"type":"event_msg","timestamp":"2026-12-14T00:00:01Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":7,"cached_input_tokens":1,"cache_write_input_tokens":3,"output_tokens":11,"reasoning_output_tokens":2,"total_tokens":21},"last_usage_includes_reasoning":true,"model_context_window":272000,"total_token_usage":{"input_tokens":700,"cached_input_tokens":100,"cache_write_input_tokens":30,"output_tokens":1100,"reasoning_output_tokens":200,"total_tokens":2100}},"rate_limits":null}}"#,
+            "
+",
+        );
+
+        let convs = scan_synthetic_jsonl(content).unwrap();
+        let assistant = &convs[0].messages[0];
+        assert_eq!(assistant.extra["cass"]["token_usage"]["input_tokens"], 7);
+        assert_eq!(
+            assistant.extra["cass"]["token_usage"]["cache_write_input_tokens"],
+            3
+        );
+        assert_eq!(assistant.extra["cass"]["token_usage"]["output_tokens"], 11);
+        assert_eq!(assistant.extra["cass"]["token_usage"]["total_tokens"], 21);
+        assert_eq!(assistant.extra["cass"]["token_usage"]["data_source"], "api");
+    }
+
+    #[test]
+    fn scan_codex_token_count_rejects_non_boolean_last_usage_includes_reasoning() {
+        let content = concat!(
+            r#"{"type":"response_item","timestamp":"2026-12-14T00:00:00Z","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer"}]}}"#,
+            "
+",
+            r#"{"type":"event_msg","timestamp":"2026-12-14T00:00:01Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":7,"cached_input_tokens":1,"output_tokens":11,"reasoning_output_tokens":2,"total_tokens":21},"last_usage_includes_reasoning":"yes","model_context_window":272000,"total_token_usage":{"input_tokens":700,"cached_input_tokens":100,"output_tokens":1100,"reasoning_output_tokens":200,"total_tokens":2100}},"rate_limits":null}}"#,
+            "
+",
+        );
+
+        let err = scan_synthetic_jsonl(content).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("token_count last_usage_includes_reasoning must be a boolean"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
