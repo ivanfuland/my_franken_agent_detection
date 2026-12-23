@@ -247,15 +247,6 @@ impl GeminiConnector {
                     }
                 }
             }
-            if Self::looks_like_root(&ctx.data_dir) {
-                explicit.push(ScanRoot::local(ctx.data_dir.clone()));
-            }
-            if ctx.data_dir.file_name().is_some_and(|n| n == ".gemini") {
-                let candidate = ctx.data_dir.join("tmp");
-                if Self::looks_like_root(&candidate) {
-                    explicit.push(ScanRoot::local(candidate));
-                }
-            }
             explicit
         };
 
@@ -985,6 +976,52 @@ mod tests {
         assert_eq!(convs.len(), 1);
         assert_eq!(convs[0].source_path, session_path);
         assert_eq!(convs[0].messages.len(), 2);
+    }
+
+    #[test]
+    fn explicit_roots_ignore_unrelated_gemini_data_dir_and_support_multiple_files() {
+        let tmp = TempDir::new().unwrap();
+        let selected_hash = tmp.path().join("selected-hash");
+        let selected_chats = selected_hash.join("chats");
+        fs::create_dir_all(&selected_chats).unwrap();
+        let session_json = |id: &str| {
+            format!(r#"{{"sessionId":"{id}","messages":[{{"type":"user","content":"hello"}}]}}"#)
+        };
+        fs::write(
+            selected_chats.join("session-new-a.json"),
+            session_json("new-a"),
+        )
+        .unwrap();
+        fs::write(
+            selected_chats.join("session-new-b.json"),
+            session_json("new-b"),
+        )
+        .unwrap();
+
+        let unrelated_hash = tmp.path().join("unrelated-hash");
+        let unrelated_chats = unrelated_hash.join("chats");
+        fs::create_dir_all(&unrelated_chats).unwrap();
+        fs::write(
+            unrelated_chats.join("session-old.json"),
+            session_json("old"),
+        )
+        .unwrap();
+
+        let connector = GeminiConnector::new();
+        let ctx = ScanContext::with_roots(
+            unrelated_hash,
+            vec![ScanRoot::local(selected_hash)],
+            Some(0),
+        );
+        let discovered = connector.discover_source_files(&ctx).unwrap();
+        assert_eq!(discovered.len(), 2);
+        let convs = connector.scan(&ctx).unwrap();
+        assert_eq!(convs.len(), 2);
+        assert!(
+            convs
+                .iter()
+                .all(|conversation| conversation.external_id.as_deref() != Some("old"))
+        );
     }
 
     #[test]

@@ -72,7 +72,9 @@ impl KimiConnector {
     }
 
     fn append_kimi_roots(roots: &mut Vec<PathBuf>, base: &Path) {
-        if Self::looks_like_kimi_storage(base) {
+        if base.is_file() && base.file_name().is_some_and(|name| name == "wire.jsonl") {
+            roots.push(base.to_path_buf());
+        } else if Self::looks_like_kimi_storage(base) {
             roots.push(base.to_path_buf());
             return;
         }
@@ -93,6 +95,14 @@ impl KimiConnector {
 
     /// Find all wire.jsonl files under a root.
     fn wire_files(root: &Path) -> Vec<PathBuf> {
+        if root.is_file() {
+            return if root.file_name().is_some_and(|name| name == "wire.jsonl") {
+                vec![root.to_path_buf()]
+            } else {
+                Vec::new()
+            };
+        }
+
         let mut out = Vec::new();
         if !root.exists() {
             return out;
@@ -130,12 +140,6 @@ impl KimiConnector {
                 let mut candidates = Vec::new();
                 Self::append_kimi_roots(&mut candidates, &scan_root.path);
                 roots.extend(candidates.into_iter().map(|path| scan_root.with_path(path)));
-            }
-
-            if ctx.data_dir.exists() {
-                let mut candidates = Vec::new();
-                Self::append_kimi_roots(&mut candidates, &ctx.data_dir);
-                roots.extend(candidates.into_iter().map(ScanRoot::local));
             }
         }
 
@@ -652,6 +656,46 @@ mod tests {
 
         assert_eq!(convs.len(), 1);
         assert_eq!(convs[0].external_id, Some("sess-001".to_string()));
+    }
+
+    #[test]
+    fn explicit_single_file_root_scans_only_that_kimi_session() {
+        let dir = TempDir::new().unwrap();
+        let storage = create_kimi_storage(&dir);
+        let lines = [
+            r#"{"timestamp":1772857971.0,"message":{"type":"TurnBegin","payload":{"role":"human","content":"hello"}}}"#,
+        ];
+        write_wire_file(&storage, "work-a", "first", &lines);
+        write_wire_file(&storage, "work-b", "second", &lines);
+        let second = storage.join("work-b/second/wire.jsonl");
+
+        let connector = KimiConnector::new();
+        let full_ctx = ScanContext::with_roots(
+            dir.path().join("unrelated-data"),
+            vec![ScanRoot::local(storage.clone())],
+            Some(0),
+        );
+        let single_ctx = ScanContext::with_roots(
+            dir.path().join("unrelated-data"),
+            vec![ScanRoot::local(second.clone())],
+            Some(0),
+        );
+        let discovered = connector.discover_source_files(&single_ctx).unwrap();
+        assert_eq!(
+            discovered
+                .iter()
+                .filter(|source| source.source_path == second)
+                .count(),
+            1
+        );
+        let single = connector.scan(&single_ctx).unwrap();
+        assert_eq!(single.len(), 1);
+        let full = connector.scan(&full_ctx).unwrap();
+        let full_second = full
+            .iter()
+            .find(|conversation| conversation.source_path == second)
+            .unwrap();
+        assert_eq!(single[0].external_id, full_second.external_id);
     }
 
     #[test]
