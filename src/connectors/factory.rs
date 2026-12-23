@@ -59,7 +59,14 @@ impl FactoryConnector {
     }
 
     fn append_factory_roots(roots: &mut Vec<PathBuf>, base: &Path) {
-        if looks_like_factory_storage(base) {
+        if base.is_file()
+            && base
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("jsonl"))
+        {
+            roots.push(base.to_path_buf());
+        } else if looks_like_factory_storage(base) {
             roots.push(base.to_path_buf());
             return;
         }
@@ -76,6 +83,35 @@ impl FactoryConnector {
         if candidate.exists() {
             roots.push(candidate);
         }
+    }
+
+    fn session_files(root: &Path) -> Vec<PathBuf> {
+        if root.is_file() {
+            return if root
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("jsonl"))
+            {
+                vec![root.to_path_buf()]
+            } else {
+                Vec::new()
+            };
+        }
+
+        let mut files = Vec::new();
+        for entry in WalkDir::new(root).into_iter().flatten() {
+            if entry.file_type().is_file()
+                && entry
+                    .path()
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("jsonl"))
+            {
+                files.push(entry.path().to_path_buf());
+            }
+        }
+        files.sort();
+        files
     }
 
     fn source_roots(ctx: &ScanContext) -> Vec<ScanRoot> {
@@ -96,12 +132,6 @@ impl FactoryConnector {
                 Self::append_factory_roots(&mut candidates, &scan_root.path);
                 roots.extend(candidates.into_iter().map(|path| scan_root.with_path(path)));
             }
-
-            if ctx.data_dir.exists() {
-                let mut candidates = Vec::new();
-                Self::append_factory_roots(&mut candidates, &ctx.data_dir);
-                roots.extend(candidates.into_iter().map(ScanRoot::local));
-            }
         }
 
         roots.sort_by(|a, b| a.path.cmp(&b.path));
@@ -116,25 +146,18 @@ impl FactoryConnector {
             if !root.path.exists() {
                 continue;
             }
-            for entry in WalkDir::new(&root.path).into_iter().flatten() {
-                if !entry.file_type().is_file() {
+            for path in Self::session_files(&root.path) {
+                if !seen_files.insert(dedupe_path_key(&path)) {
                     continue;
                 }
-                let path = entry.path();
-                if path.extension().and_then(|s| s.to_str()) != Some("jsonl") {
-                    continue;
-                }
-                if !seen_files.insert(dedupe_path_key(path)) {
-                    continue;
-                }
-                if !file_modified_since(path, ctx.since_ts) {
+                if !file_modified_since(&path, ctx.since_ts) {
                     continue;
                 }
                 out.push(
                     DiscoveredSourceFile::new(
                         "factory",
                         &root,
-                        path.to_path_buf(),
+                        path.clone(),
                         DiscoveredSourceRole::PrimarySessionLog,
                         true,
                     )
@@ -185,27 +208,19 @@ impl Connector for FactoryConnector {
                 continue;
             }
 
-            for entry in WalkDir::new(&root).into_iter().flatten() {
-                if !entry.file_type().is_file() {
-                    continue;
-                }
-
+            for path in Self::session_files(&root) {
                 // Only process .jsonl files (skip .settings.json)
-                let path = entry.path();
-                if path.extension().and_then(|s| s.to_str()) != Some("jsonl") {
-                    continue;
-                }
 
-                if !seen_files.insert(dedupe_path_key(path)) {
+                if !seen_files.insert(dedupe_path_key(&path)) {
                     continue;
                 }
 
                 // Skip files not modified since last scan (incremental indexing)
-                if !file_modified_since(path, ctx.since_ts) {
+                if !file_modified_since(&path, ctx.since_ts) {
                     continue;
                 }
 
-                match parse_factory_session(path) {
+                match parse_factory_session(&path) {
                     Ok(Some(conv)) => convs.push(conv),
                     Ok(None) => {}
                     Err(e) => {
@@ -520,6 +535,51 @@ mod tests {
         assert_eq!(convs[0].messages[0].content, "Hello Factory");
         assert_eq!(convs[0].messages[1].role, "assistant");
         crate::connectors::assert_discovery_covers_scan_sources(&connector, &ctx);
+    }
+
+    #[test]
+    fn explicit_single_file_root_scans_only_that_factory_session() {
+        let dir = TempDir::new().unwrap();
+        let storage = create_factory_storage(&dir);
+        let lines_first = [
+            r#"{"type":"session_start","id":"first","cwd":"/Users/dev/one"}"#,
+            r#"{"type":"message","message":{"role":"user","content":"first"}}"#,
+        ];
+        let lines_second = [
+            r#"{"type":"session_start","id":"second","cwd":"/Users/dev/two"}"#,
+            r#"{"type":"message","message":{"role":"user","content":"second"}}"#,
+        ];
+        write_session_file(&storage, "-Users-dev-one", "first", &lines_first);
+        write_session_file(&storage, "-Users-dev-two", "second", &lines_second);
+        let second = storage.join("-Users-dev-two/second.jsonl");
+
+        let connector = FactoryConnector::new();
+        let full_ctx = ScanContext::with_roots(
+            dir.path().join("unrelated-data"),
+            vec![ScanRoot::local(storage.clone())],
+            Some(0),
+        );
+        let single_ctx = ScanContext::with_roots(
+            dir.path().join("unrelated-data"),
+            vec![ScanRoot::local(second.clone())],
+            Some(0),
+        );
+        let discovered = connector.discover_source_files(&single_ctx).unwrap();
+        assert_eq!(
+            discovered
+                .iter()
+                .filter(|source| source.source_path == second)
+                .count(),
+            1
+        );
+        let single = connector.scan(&single_ctx).unwrap();
+        assert_eq!(single.len(), 1);
+        let full = connector.scan(&full_ctx).unwrap();
+        let full_second = full
+            .iter()
+            .find(|conversation| conversation.source_path == second)
+            .unwrap();
+        assert_eq!(single[0].external_id, full_second.external_id);
     }
 
     #[test]

@@ -52,7 +52,20 @@ impl QwenConnector {
     }
 
     fn append_qwen_roots(roots: &mut Vec<PathBuf>, base: &Path) {
-        if Self::looks_like_qwen_storage(base) {
+        if base.is_file()
+            && base
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    name.starts_with("session-")
+                        && base
+                            .extension()
+                            .and_then(|extension| extension.to_str())
+                            .is_some_and(|extension| extension.eq_ignore_ascii_case("json"))
+                })
+        {
+            roots.push(base.to_path_buf());
+        } else if Self::looks_like_qwen_storage(base) {
             roots.push(base.to_path_buf());
             return;
         }
@@ -73,6 +86,23 @@ impl QwenConnector {
 
     /// Find all session-*.json files under a root.
     fn session_files(root: &Path) -> Vec<PathBuf> {
+        if root.is_file() {
+            return if root
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    name.starts_with("session-")
+                        && root
+                            .extension()
+                            .and_then(|extension| extension.to_str())
+                            .is_some_and(|extension| extension.eq_ignore_ascii_case("json"))
+                }) {
+                vec![root.to_path_buf()]
+            } else {
+                Vec::new()
+            };
+        }
+
         let mut out = Vec::new();
         if !root.exists() {
             return out;
@@ -114,12 +144,6 @@ impl QwenConnector {
                 let mut candidates = Vec::new();
                 Self::append_qwen_roots(&mut candidates, &scan_root.path);
                 roots.extend(candidates.into_iter().map(|path| scan_root.with_path(path)));
-            }
-
-            if ctx.data_dir.exists() {
-                let mut candidates = Vec::new();
-                Self::append_qwen_roots(&mut candidates, &ctx.data_dir);
-                roots.extend(candidates.into_iter().map(ScanRoot::local));
             }
         }
 
@@ -946,5 +970,47 @@ mod tests {
         let convs = connector.scan(&ctx).unwrap();
 
         assert_eq!(convs.len(), 1);
+    }
+
+    #[test]
+    fn explicit_single_file_root_scans_only_that_qwen_session() {
+        let dir = TempDir::new().unwrap();
+        let storage = create_qwen_storage(&dir);
+        let session = |id: &str| {
+            format!(
+                r#"{{"sessionId":"{id}","projectHash":"hash","messages":[{{"type":"user","content":"hello"}}]}}"#
+            )
+        };
+        write_session_file(&storage, "hash-a", "session-a.json", &session("first"));
+        write_session_file(&storage, "hash-b", "session-b.json", &session("second"));
+        let second = storage.join("hash-b/chats/session-b.json");
+
+        let connector = QwenConnector::new();
+        let full_ctx = ScanContext::with_roots(
+            dir.path().join("unrelated-data"),
+            vec![ScanRoot::local(storage.clone())],
+            Some(0),
+        );
+        let single_ctx = ScanContext::with_roots(
+            dir.path().join("unrelated-data"),
+            vec![ScanRoot::local(second.clone())],
+            Some(0),
+        );
+        let discovered = connector.discover_source_files(&single_ctx).unwrap();
+        assert_eq!(
+            discovered
+                .iter()
+                .filter(|source| source.source_path == second)
+                .count(),
+            1
+        );
+        let single = connector.scan(&single_ctx).unwrap();
+        assert_eq!(single.len(), 1);
+        let full = connector.scan(&full_ctx).unwrap();
+        let full_second = full
+            .iter()
+            .find(|conversation| conversation.source_path == second)
+            .unwrap();
+        assert_eq!(single[0].external_id, full_second.external_id);
     }
 }

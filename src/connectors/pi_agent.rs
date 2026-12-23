@@ -169,8 +169,29 @@ impl PiAgentConnector {
         }
     }
 
+    fn is_session_file(path: &Path) -> bool {
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        path.is_file()
+            && name.contains('_')
+            && path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("jsonl"))
+    }
+
     /// Find all session JSONL files under the sessions directory.
     fn session_files(root: &Path) -> Vec<PathBuf> {
+        if root.is_file() {
+            return if Self::is_session_file(root) {
+                vec![root.to_path_buf()]
+            } else {
+                Vec::new()
+            };
+        }
+
         let mut out = Vec::new();
         let sessions = Self::sessions_dir(root);
         if !sessions.exists() {
@@ -178,14 +199,8 @@ impl PiAgentConnector {
         }
         for entry in WalkDir::new(sessions).into_iter().flatten() {
             if entry.file_type().is_file() {
-                let name = entry.file_name().to_str().unwrap_or("");
-                // Pi-agent session files are named <timestamp>_<uuid>.jsonl
-                if Path::new(name)
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"))
-                    && name.contains('_')
-                {
+                // Pi-agent session files are named <timestamp>_<uuid>.jsonl.
+                if Self::is_session_file(entry.path()) {
                     out.push(entry.path().to_path_buf());
                 }
             }
@@ -288,7 +303,8 @@ impl PiAgentConnector {
     }
 
     fn looks_like_root(path: &Path) -> bool {
-        path.join("sessions").exists()
+        (path.is_file() && Self::is_session_file(path))
+            || path.join("sessions").exists()
             || path
                 .file_name()
                 .is_some_and(|n| n.to_str().unwrap_or("").contains("pi"))
@@ -314,15 +330,6 @@ impl PiAgentConnector {
                 homes.extend(Self::default_homes().into_iter().map(ScanRoot::local));
             }
         } else {
-            if Self::looks_like_root(&ctx.data_dir) {
-                homes.push(ScanRoot::local(ctx.data_dir.clone()));
-            }
-            let mut data_candidates = Vec::new();
-            Self::append_explicit_homes(&mut data_candidates, &ctx.data_dir, &|path| {
-                Self::looks_like_root(path)
-            });
-            homes.extend(data_candidates.into_iter().map(ScanRoot::local));
-
             for scan_root in &ctx.scan_roots {
                 let candidates = [
                     scan_root.path.clone(),
@@ -344,18 +351,35 @@ impl PiAgentConnector {
             }
         }
 
-        for home in &mut homes {
-            if home.path.is_file() {
-                home.path = home.path.parent().unwrap_or(&home.path).to_path_buf();
-            }
-        }
-
         let mut seen = HashSet::new();
         homes.retain(|root| {
             let canonical = std::fs::canonicalize(&root.path).unwrap_or_else(|_| root.path.clone());
             seen.insert(canonical)
         });
         homes
+    }
+
+    fn session_root_for_external_id(root: &Path, file: &Path) -> PathBuf {
+        if !root.is_file() {
+            return Self::sessions_dir(root);
+        }
+
+        let Some(parent) = file.parent() else {
+            return file.to_path_buf();
+        };
+        if parent.file_name().is_some_and(|name| name == "sessions") {
+            return parent.to_path_buf();
+        }
+        if let Some(candidate) = parent.parent()
+            && (candidate.file_name().is_some_and(|name| name == "sessions")
+                || candidate
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.contains("pi_agent_sessions")))
+        {
+            return candidate.to_path_buf();
+        }
+        parent.to_path_buf()
     }
 
     fn discover_sources(ctx: &ScanContext) -> Vec<DiscoveredSourceFile> {
@@ -397,6 +421,10 @@ impl PiAgentConnector {
     ///   always-present `session-index.sqlite` metadata index sidecar has no
     ///   `_`, so default JSONL installs never trip this diagnostic.
     fn detect_unsupported_stores(root: &Path) -> Vec<UnsupportedPiStore> {
+        if root.is_file() {
+            return Vec::new();
+        }
+
         let mut out = Vec::new();
         let sessions = Self::sessions_dir(root);
         if !sessions.exists() {
@@ -493,11 +521,6 @@ impl Connector for PiAgentConnector {
             if files.is_empty() {
                 continue;
             }
-            // Hoisted out of the per-file loop so we compute the
-            // sessions_dir filesystem stat exactly once per home
-            // instead of once per session file.
-            let sessions_dir = Self::sessions_dir(&home);
-
             for file in files {
                 // Guard against the same session file being reached through
                 // two homes (e.g. a symlink from ~/.pi/agent → ~/.omp/agent).
@@ -514,6 +537,9 @@ impl Connector for PiAgentConnector {
 
                 // Use the parent directory name + filename as external_id
                 // e.g., "--Users-foo-project--/2024-01-15T10-30-00_uuid.jsonl"
+                // Keep this path-derived fallback identical for directory and
+                // single-file roots; embedded session ids still take priority.
+                let sessions_dir = Self::session_root_for_external_id(&home, &source_path);
                 let external_id = source_path
                     .strip_prefix(&sessions_dir)
                     .ok()
@@ -2201,6 +2227,69 @@ mod tests {
         assert!(
             formats.contains("sqlite_sessions"),
             "expected SQLite diagnostic, got {diags:?}"
+        );
+    }
+
+    #[test]
+    fn explicit_single_file_root_does_not_leak_pi_siblings_and_preserves_external_id() {
+        let dir = TempDir::new().unwrap();
+        let mirror = dir.path().join(".pi_agent_sessions_deadbeef");
+        let workspace = mirror.join("--Users-dev-proj--");
+        fs::create_dir_all(&workspace).unwrap();
+        let new_file = workspace.join("2026-01-10T10-00-00_new.jsonl");
+        let header = r#"{"type":"session","id":"11111111-1111-4111-8111-111111111111","cwd":"/Users/dev/project"}
+{"type":"message","message":{"role":"user","content":"new"}}"#;
+        for suffix in ["old-a", "old-b", "old-c", "old-d"] {
+            fs::write(
+                workspace.join(format!("2026-01-10T09-00-00_{suffix}.jsonl")),
+                header,
+            )
+            .unwrap();
+        }
+        fs::write(&new_file, header).unwrap();
+
+        let connector = PiAgentConnector::new();
+        let full_ctx = ScanContext::with_roots(
+            dir.path().join("unrelated-data-dir"),
+            vec![ScanRoot::local(mirror.clone())],
+            Some(0),
+        );
+        let single_ctx = ScanContext::with_roots(
+            dir.path().join("unrelated-data-dir"),
+            vec![ScanRoot::local(new_file.clone())],
+            Some(0),
+        );
+        let discovered = connector.discover_source_files(&single_ctx).unwrap();
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].source_path, new_file);
+        let single = connector.scan(&single_ctx).unwrap();
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].source_path, new_file);
+        assert_eq!(
+            single[0].external_id.as_deref(),
+            Some("11111111-1111-4111-8111-111111111111")
+        );
+
+        let full = connector.scan(&full_ctx).unwrap();
+        let full_new = full
+            .iter()
+            .find(|conversation| conversation.source_path == new_file)
+            .unwrap();
+        assert_eq!(full_new.external_id, single[0].external_id);
+
+        let headerless =
+            "{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"headerless\"}}";
+        fs::write(&new_file, headerless).unwrap();
+        let full_headerless = connector.scan(&full_ctx).unwrap();
+        let single_headerless = connector.scan(&single_ctx).unwrap();
+        let full_id = full_headerless
+            .iter()
+            .find(|conversation| conversation.source_path == new_file)
+            .and_then(|conversation| conversation.external_id.clone());
+        assert_eq!(full_id, single_headerless[0].external_id);
+        assert_eq!(
+            full_id.as_deref(),
+            Some("--Users-dev-proj--/2026-01-10T10-00-00_new.jsonl")
         );
     }
 }

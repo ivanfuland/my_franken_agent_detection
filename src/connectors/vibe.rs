@@ -49,7 +49,12 @@ impl VibeConnector {
     }
 
     fn append_explicit_roots(roots: &mut Vec<PathBuf>, base: &Path) {
-        if base.exists() && Self::looks_like_vibe_storage(base) {
+        if (base.is_file()
+            && base
+                .file_name()
+                .is_some_and(|name| name == "messages.jsonl"))
+            || (base.exists() && Self::looks_like_vibe_storage(base))
+        {
             roots.push(base.to_path_buf());
         }
 
@@ -73,6 +78,17 @@ impl VibeConnector {
     }
 
     pub(crate) fn session_files(root: &Path) -> Vec<PathBuf> {
+        if root.is_file() {
+            return if root
+                .file_name()
+                .is_some_and(|name| name == "messages.jsonl")
+            {
+                vec![root.to_path_buf()]
+            } else {
+                Vec::new()
+            };
+        }
+
         let mut out = Vec::new();
         if !root.exists() {
             return out;
@@ -123,11 +139,7 @@ impl VibeConnector {
 
     fn discover_sources(ctx: &ScanContext) -> Vec<DiscoveredSourceFile> {
         let mut out = Vec::new();
-        for mut root in Self::source_roots(ctx) {
-            if root.path.is_file() {
-                let parent = root.path.parent().unwrap_or(&root.path).to_path_buf();
-                root = root.with_path(parent);
-            }
+        for root in Self::source_roots(ctx) {
             for file in Self::session_files(&root.path) {
                 if !file_modified_since(&file, ctx.since_ts) {
                     continue;
@@ -212,11 +224,7 @@ impl Connector for VibeConnector {
 
         let mut convs = Vec::new();
 
-        for mut root in roots {
-            if root.is_file() {
-                root = root.parent().unwrap_or(&root).to_path_buf();
-            }
-
+        for root in roots {
             let files = Self::session_files(&root);
             for file in files {
                 if !file_modified_since(&file, ctx.since_ts) {
@@ -469,5 +477,46 @@ mod tests {
         let mut sorted = files.clone();
         sorted.sort();
         assert_eq!(files, sorted);
+    }
+
+    #[test]
+    fn explicit_single_file_root_scans_only_that_vibe_session() {
+        let tmp = TempDir::new().unwrap();
+        let sessions = tmp.path().join(".vibe/logs/session");
+        fs::create_dir_all(&sessions).unwrap();
+        let first = write_session(
+            &sessions,
+            "first",
+            &[r#"{"role":"user","content":"first"}"#],
+        );
+        let second = write_session(
+            &sessions,
+            "second",
+            &[r#"{"role":"user","content":"second"}"#],
+        );
+
+        let connector = VibeConnector::new();
+        let full_ctx = ScanContext::with_roots(
+            tmp.path().join("unrelated-data"),
+            vec![ScanRoot::local(sessions.clone())],
+            Some(0),
+        );
+        let single_ctx = ScanContext::with_roots(
+            tmp.path().join("unrelated-data"),
+            vec![ScanRoot::local(second.clone())],
+            Some(0),
+        );
+        let discovered = connector.discover_source_files(&single_ctx).unwrap();
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].source_path, second);
+        let single = connector.scan(&single_ctx).unwrap();
+        assert_eq!(single.len(), 1);
+        let full = connector.scan(&full_ctx).unwrap();
+        let full_second = full
+            .iter()
+            .find(|conversation| conversation.source_path == second)
+            .unwrap();
+        assert_eq!(single[0].external_id, full_second.external_id);
+        assert_ne!(single[0].source_path, first);
     }
 }

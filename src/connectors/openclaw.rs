@@ -159,17 +159,19 @@ impl OpenClawConnector {
     }
 
     fn session_root_from_candidate(path: &Path) -> Option<PathBuf> {
-        let dir = if path.is_file() {
-            path.parent().unwrap_or(path)
-        } else {
-            path
-        };
-
-        if dir.file_name().and_then(|n| n.to_str()) == Some("sessions") && dir.is_dir() {
-            return Some(dir.to_path_buf());
+        if path.is_file() {
+            return if path.extension().and_then(|ext| ext.to_str()) == Some("jsonl") {
+                Some(path.to_path_buf())
+            } else {
+                None
+            };
         }
 
-        let sessions = dir.join("sessions");
+        if path.file_name().and_then(|n| n.to_str()) == Some("sessions") && path.is_dir() {
+            return Some(path.to_path_buf());
+        }
+
+        let sessions = path.join("sessions");
         if sessions.is_dir() {
             Some(sessions)
         } else {
@@ -221,6 +223,14 @@ impl OpenClawConnector {
     }
 
     fn session_files(root: &Path) -> Vec<PathBuf> {
+        if root.is_file() {
+            return if root.extension().and_then(|ext| ext.to_str()) == Some("jsonl") {
+                vec![root.to_path_buf()]
+            } else {
+                Vec::new()
+            };
+        }
+
         let mut out = Vec::new();
         if !root.exists() {
             return out;
@@ -272,11 +282,7 @@ impl OpenClawConnector {
 
     fn discover_sources(ctx: &ScanContext) -> Vec<DiscoveredSourceFile> {
         let mut out = Vec::new();
-        for mut root in Self::source_roots(ctx) {
-            if root.path.is_file() {
-                let parent = root.path.parent().unwrap_or(&root.path).to_path_buf();
-                root = root.with_path(parent);
-            }
+        for root in Self::source_roots(ctx) {
             for file in Self::session_files(&root.path) {
                 if !file_modified_since(&file, ctx.since_ts) {
                     continue;
@@ -518,12 +524,13 @@ impl Connector for OpenClawConnector {
         let mut convs = Vec::new();
         let mut scanned_agents = 0usize;
 
-        for mut root in roots {
-            if root.is_file() {
-                root = root.parent().unwrap_or(&root).to_path_buf();
-            }
-
-            let agent_directory = Self::agent_directory_from_sessions_root(&root);
+        for root in roots {
+            let identity_root = if root.is_file() {
+                root.parent().unwrap_or(&root)
+            } else {
+                &root
+            };
+            let agent_directory = Self::agent_directory_from_sessions_root(identity_root);
             let agent_slug = Self::agent_slug_for_directory(&agent_directory);
             let files = Self::session_files(&root);
             let mut agent_file_count = 0usize;
@@ -542,7 +549,7 @@ impl Connector for OpenClawConnector {
 
                 let source_path = file.clone();
                 let external_id = source_path
-                    .strip_prefix(&root)
+                    .strip_prefix(identity_root)
                     .ok()
                     .and_then(|rel| {
                         rel.with_extension("")
@@ -2160,5 +2167,40 @@ mod tests {
 
         assert_eq!(convs.len(), 1);
         assert_eq!(convs[0].agent_slug, "openclaw/alice");
+    }
+
+    #[test]
+    fn explicit_single_file_root_scans_only_that_openclaw_session() {
+        let tmp = TempDir::new().unwrap();
+        let sessions = tmp.path().join(".openclaw/agents/alice/sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let first = write_minimal_openclaw_session(&sessions, "first.jsonl", "/tmp/alice", "first");
+        let second =
+            write_minimal_openclaw_session(&sessions, "second.jsonl", "/tmp/alice", "second");
+
+        let connector = OpenClawConnector::new();
+        let full_ctx = ScanContext::with_roots(
+            tmp.path().join("unrelated-data"),
+            vec![ScanRoot::local(sessions.clone())],
+            Some(0),
+        );
+        let single_ctx = ScanContext::with_roots(
+            tmp.path().join("unrelated-data"),
+            vec![ScanRoot::local(second.clone())],
+            Some(0),
+        );
+        let discovered = connector.discover_source_files(&single_ctx).unwrap();
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].source_path, second);
+        let single = connector.scan(&single_ctx).unwrap();
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].agent_slug, "openclaw/alice");
+        let full = connector.scan(&full_ctx).unwrap();
+        let full_second = full
+            .iter()
+            .find(|conversation| conversation.source_path == second)
+            .unwrap();
+        assert_eq!(single[0].external_id, full_second.external_id);
+        assert_ne!(single[0].source_path, first);
     }
 }
